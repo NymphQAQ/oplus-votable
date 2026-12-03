@@ -51,6 +51,7 @@ number() {
 }
 vote_now() {
   vote=''; lease=''; lb=''; ls=''; lp=''; lt=''; proto=''; extra=''
+  if [ ! -f "$D/active-test.lease" ]; then vooc_vote_now; return; fi
   [ -f "$D/active-test.lease" ] && [ ! -L "$D/active-test.lease" ] || return 0
   IFS= read -r lease < "$D/active-test.lease" || :
   read -r lb ls lp lt proto extra <<EOF
@@ -70,6 +71,26 @@ EOF
   number "$node/force_active" 0 1
   [ "$value" != 1 ] || [ "$lease" != "$current_lease" ] || vote="$candidate_vote"
   return 0
+}
+vooc_vote_now() {
+  path="$D/vooc-bcc.lease"
+  [ -f "$path" ] && [ ! -L "$path" ] || return 0
+  lease=''; IFS= read -r lease < "$path" || :
+  read -r lb ls lp lt proto previous_en previous_ma factor pending extra <<EOF
+$lease
+EOF
+  [ "$lb" = "$boot" ] && [ "$proto" = vooc ] && uint "$ls" && uint "$lp" && [ "${#lp}" -le 9 ] &&
+    [ "$lp" -gt 1 ] && uint "$lt" && [ "${#lt}" -le 5 ] && [ "$lt" -ge 100 ] && [ "$lt" -le 11000 ] &&
+    uint "$previous_en" && [ "${#previous_en}" = 1 ] && [ "$previous_en" -le 1 ] && uint "$previous_ma" && [ "${#previous_ma}" -le 5 ] && [ "$previous_ma" -le 20000 ] &&
+    [ "$pending" = 0 ] && [ -z "$extra" ] && kill -0 "$lp" 2>/dev/null || return 0
+  case "$factor" in 50|100) ;; *) return 0;; esac
+  number /sys/class/oplus_mms/vooc/item_id 0 0; [ "$value" = 0 ] || return 0
+  number /sys/class/oplus_mms/vooc/data 0 1; [ "$value" = 1 ] || [ -f "$D/vooc-mmi.lease" ] || return 0
+  number /proc/oplus-votable/VOOC_CURR/force_active 0 1; [ "$value" = 0 ] || return 0
+  actual="$(awk '$2=="BCC_VOTER:" && $3=="en=1" {sub(/^v=/,"",$4);print $4;exit}' /proc/oplus-votable/VOOC_CURR/status 2>/dev/null)"
+  [ "$actual" = "$lt" ] || return 0
+  current_lease=''; IFS= read -r current_lease < "$path" || :
+  [ "$lease" != "$current_lease" ] || vote="$lt"
 }
 running() {
   [ -f "$K/owner" ] && [ ! -L "$K" ] && [ ! -L "$K/owner" ] || return 1

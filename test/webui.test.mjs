@@ -17,7 +17,7 @@ const prop = readFileSync(join(dir,'module.prop'),'utf8');
 
 test('UI、模块与安装包版本一致，温度控制与温度伪装入口及参数范围明确',()=>{
   const version=/^version=([^\n]+)/m.exec(prop)[1];
-  assert.equal(version,'0.9.29-compact-chart');
+  assert.equal(version,'0.9.38-vooc-lock');
   assert.ok(html.includes('ADAPTIVE · v'+version.split('-')[0]));
   assert.ok(readFileSync(join(dir,'build.mjs'),'utf8').includes('oplus-votable-'+version+'.zip'));
   for(const kind of ['Range','Input']) assert.match(html,new RegExp('id="cvFastGap'+kind+'" min="0" max="50" step="1" value="15"'));
@@ -31,7 +31,7 @@ test('UI、模块与安装包版本一致，温度控制与温度伪装入口及
   }
   assert.match(html,/data-detail="thermal"/);
   assert.match(html,/id="thermalSwitch" role="switch"/);
-  for(const [name,min,max,value] of [['Limit',20,60,50],['Vote',500,5000,1000],['Gap',1,5,2]]) {
+  for(const [name,min,max,value] of [['Limit',1,100,50],['Vote',500,5000,1000],['Gap',1,5,2]]) {
     for(const kind of ['Range','Input']) {
       assert.match(html,new RegExp('id="thermal'+name+kind+'" min="'+min+'" max="'+max+'"[^>]*value="'+value+'"'));
     }
@@ -273,13 +273,13 @@ test('内核 UFCS 请求日志只读提取并标注请求年龄、退出事件',
   assert.throws(()=>utils.parseKernelSnapshot('NO_DMESG'),/缺少/);
 });
 
-test('控制首页仅提供 UFCS/PPS 双协议控制且 VOOC 不可控',()=>{
+test('控制首页保留三个协议，VOOC 设置只有一个开关',()=>{
   const markup=readFileSync(join(dir,'webroot/index.html'),'utf8');
   assert.match(markup,/id="monitorSwitch"/);
   assert.match(markup,/id="monitorState"/);
   assert.match(markup,/role="switch"/);
   assert.doesNotMatch(markup,/id="manualSwitch"|id="manualState"/);
-  for (const k of ['UFCS','PPS']) {
+  for (const k of ['UFCS','PPS','VOOC']) {
     assert.match(markup,new RegExp('id="protoSwitch'+k+'"'));
     assert.match(markup,new RegExp('id="protoState'+k+'"'));
     assert.match(markup,new RegExp('id="protoTag'+k+'"'));
@@ -291,6 +291,13 @@ test('控制首页仅提供 UFCS/PPS 双协议控制且 VOOC 不可控',()=>{
   }
   assert.match(markup,/data-detail="UFCS"/);
   assert.match(markup,/data-detail="PPS"/);
+  assert.match(markup,/data-detail="VOOC"/);
+  assert.match(markup,/id="protoSwitchVOOC"/);
+  const vooc=/<section id="control-detail-VOOC"[^>]*>[\s\S]*?<\/section>/.exec(markup)[0];
+  assert.deepEqual([...vooc.matchAll(/<input[^>]*id="([^"]+)"/g)].map(match=>match[1]),['protoSwitchVOOC']);
+  assert.doesNotMatch(markup,/id="voocSwitch"|id="voocGear"|id="voocMode"|id="voocWaitInput"/);
+  assert.doesNotMatch(app,/OplusVoocControl\.createUI/);
+  assert.match(app,/voocBccStatus/);
   assert.match(markup,/data-detail="advanced"/);
   assert.match(markup,/data-control-back/);
   assert.doesNotMatch(markup,/id="confirmTest"|id="testSwitch"/);
@@ -338,7 +345,7 @@ test('WebUI 提供独立电压滑条，UFCS 最高 4660、PPS 最高 4560 且双
   assert.doesNotMatch(app,/capValue|controlCap|CAP_RAW/);
 });
 
-test('WebUI 提供 UFCS/PPS 独立投票上限，PPS 最高 5800',()=>{
+test('WebUI 提供 UFCS/PPS 独立投票上限',()=>{
   const markup=readFileSync(join(dir,'webroot/index.html'),'utf8');
   for (const k of ['UFCS','PPS']) {
     const top=k==='PPS' ? '5800' : '13500';
@@ -349,7 +356,7 @@ test('WebUI 提供 UFCS/PPS 独立投票上限，PPS 最高 5800',()=>{
     assert.match(markup,new RegExp('id="voteMaxInput'+k+'"[^>]*min="1000"[^>]*max="'+top+'"'));
   }
   assert.match(app,/PPS_VOTE_MAX_MAX = 5800/);
-  assert.doesNotMatch(markup,/id="protoSwitchVOOC"|id="voteMaxRangeVOOC"/);
+  assert.doesNotMatch(markup,/id="voteMaxRangeVOOC"/);
   assert.match(app,/voteMaxRange/);
   assert.match(app,/voteMaxInput/);
   assert.match(app,/--vote-max-set/);
@@ -414,7 +421,7 @@ test('温度伪装面板只使用预定义命令读写，且不改动温控设�
   assert.match(app,/FAKETEMP_ENABLED/);
   assert.match(app,/FAKETEMP_VALUE_DECI/);
   assert.match(app,/FAKETEMP_STATE/);
-  assert.match(app,/CONTROL_DETAILS = \['UFCS', 'PPS', 'advanced', 'thermal', 'faketemp', 'pulse', 'cv', 'handoff'\]/);
+  assert.match(app,/CONTROL_DETAILS = \['UFCS', 'PPS', 'VOOC', 'advanced', 'thermal', 'faketemp', 'pulse', 'cv', 'handoff'\]/);
 });
 
 test('WebUI 仅使用预定义控制命令，不接受用户输入的任意命令',()=>{

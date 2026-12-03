@@ -14,11 +14,11 @@ const root = dirname(fileURLToPath(import.meta.url));
 const stage = mkdtempSync(join(tmpdir(), 'oplus-votable-build-'));
 const expected = [
   'module.prop','service.sh','uninstall.sh','watchdog.sh',
-  'charge-test.sh','customize.sh','charging-history.sh',
+  'charge-test.sh','vooc-control.sh','customize.sh','charging-history.sh',
   'webroot/index.html','webroot/app.js','webroot/log-utils.js',
   'webroot/log-reader.sh','webroot/charging-history.js',
 ];
-const output = join(root, 'dist', 'oplus-votable-0.9.29-compact-chart.zip');
+const output = join(root, 'dist', 'oplus-votable-0.9.38-vooc-lock.zip');
 try {
   mkdirSync(join(stage, 'package'));
   for (const name of expected) {

@@ -200,7 +200,9 @@ test('charge-test.sh 常量与算法模型保持一致',()=>{
   assert.match(s,/control_proto\(\) \{ case "\$1" in ufcs\|pps\)/);
   assert.match(s,/\bUFCS_CURR\b/);
   assert.match(s,/\bVOOC_CURR\b/);
-  assert.match(s,/旧租约清理专用/);
+  assert.doesNotMatch(s,/vooc_native_ceiling\(\)/);
+  assert.match(s,/auto-control\.vooc\.lock-enabled/);
+  assert.match(s,/vooc-control\.sh/);
   assert.match(s,/! control_proto "\$ap"/);
   assert.match(s,/\bPPS_CURR\b/);
   assert.match(s,/START_ADAPTIVE_\$target/);

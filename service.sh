@@ -10,6 +10,13 @@ sleep 5
     sleep 5
   done
 ) &
+# VOOC BCC 控制器巡检：恢复残留租约，按开关启动。
+(
+  while [ -f "$MODDIR/vooc-control.sh" ]; do
+    sh "$MODDIR/vooc-control.sh" --ensure >/dev/null 2>&1
+    sleep 5
+  done
+) &
 # 温度伪装独立巡检，不能被常驻的租约守护阻塞；自适应模式由独立进程每秒更新。
 (
   while [ -f "$MODDIR/charge-test.sh" ]; do

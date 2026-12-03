@@ -160,6 +160,13 @@
     #advReset { margin-top:18px; }
     #protoResetUFCS, #protoResetPPS { margin-top:14px; }
     #protoSaveStatusUFCS, #protoSaveStatusPPS { margin-top:12px; }
+    #control-detail-VOOC { font-family:"Noto Sans SC",sans-serif; }
+    .vooc-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); margin:12px 0; }
+    .vooc-metrics .value { font-size:20px; font-variant-numeric:tabular-nums; }
+    .vooc-actions { display:flex; gap:8px; margin-top:12px; }
+    .vooc-actions button { min-height:44px; flex:1; }
+    #voocStop { color:var(--red); border-color:var(--red); }
+    #control-detail-VOOC select, #control-detail-VOOC input { min-height:44px; font-size:16px; }
     .log-pane { background:var(--panel); border:1px solid var(--stroke); border-radius:var(--radius); overflow:hidden; }
     .log-header { padding:14px 15px; border-bottom:1px solid var(--stroke); display:flex; justify-content:space-between; align-items:center; gap:10px; color:var(--muted); font-size:11px; }
     .log-list { max-height:530px; overflow:auto; overscroll-behavior:contain; padding:0 12px; }
@@ -262,8 +269,8 @@
     @media (max-width:390px) { .wrap {padding-left:13px;padding-right:13px;} .brandmark{width:39px;height:39px;} h1{font-size:19px;} }
   </style>
   <script src="./log-utils.js" defer></script>
-  <script src="./charging-history.js?v=0.9.29" defer></script>
-  <script src="./app.js?v=0.9.29" defer></script>
+  <script src="./charging-history.js?v=0.9.38" defer></script>
+  <script src="./app.js?v=0.9.38" defer></script>
 </head>
 <body>
   <main class="wrap">
@@ -272,14 +279,14 @@
         <div class="brandmark" aria-hidden="true">U</div>
         <div><h1>oplus-votable</h1><div class="subtitle">电流控制 · 电池实时状态</div></div>
       </div>
-      <span class="pill">ADAPTIVE · v0.9.29</span>
+      <span class="pill">ADAPTIVE · v0.9.38</span>
     </header>
 
     <div id="error" role="alert" hidden></div>
     <section id="page-control" class="tab-page" role="tabpanel" aria-labelledby="tab-control" hidden>
     <div id="control-index">
-    <div class="notice"><strong>oplus-votable 电流控制</strong> · 仅在 UFCS / PPS 协议在线且对应开关开启时，使用自适应投票值控制电流上限。VOOC / SUPERVOOC 仍可只读识别和诊断，不再进行主动电流控制。UFCS 默认电压 4560 mV / 投票上限 10900 mA；PPS 默认电压 4460 mV / 投票上限 5800 mA。温度控制默认开启、上限 50°C；温度伪装默认开启、36°C，可在设置中调整。</div>
-    <div class="section-head"><h2>电流控制</h2><small>自适应 · 仅 UFCS / PPS 双协议调参</small></div>
+    <div class="notice"><strong>oplus-votable 电流控制</strong> · UFCS / PPS 使用通用投票调节；VOOC / SUPERVOOC 使用 BCC 升流、恒压和涓流控制。</div>
+    <div class="section-head"><h2>电流控制</h2><small>UFCS / PPS 自适应 · VOOC BCC 电压调节</small></div>
     <section class="status-panel" aria-label="电流控制总览">
       <p id="controlReadiness" class="detail" aria-live="polite">正在读取控制状态…</p>
       <p id="controlLease" class="detail">检查本模块控制进程…</p>
@@ -301,6 +308,11 @@
         <span class="entry-icon">🔋</span>
         <span class="entry-body"><strong>PPS 设置</strong><small>设定电压、投票上限（最高 5800）</small></span>
         <span class="proto-tag" id="protoTagPPS">读取中…</span><span class="entry-chevron" aria-hidden="true">›</span>
+      </button>
+      <button class="control-entry" type="button" data-detail="VOOC" aria-controls="control-detail-VOOC">
+        <span class="entry-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19v-4h5v-4h5V7h6M17 4l3 3-3 3"/></svg></span>
+        <span class="entry-body"><strong>VOOC / SUPERVOOC</strong><small>BCC 电压自适应 · 上限按可用档位调整</small></span>
+        <span class="proto-tag" id="protoTagVOOC">默认关闭</span><span class="entry-chevron" aria-hidden="true">›</span>
       </button>
       <button class="control-entry" type="button" data-detail="advanced" aria-controls="control-detail-advanced">
         <span class="entry-icon">⚙</span>
@@ -404,6 +416,23 @@
         <div class="vote-note">检测到 PPS 且协议开关开启时自动接管 PPS_CURR（投票值单位 mA）。投票值从「投票初始值」起步，每「监控时间」检查一次：电压低于「设定值 + 升流截止压差」时按「提升步进」上升（最高为投票值上限）；电压超过设定值时按「降低步进」下降（最低 1000 mA）；两者之间保持不变。协议不再在线或开关关闭时立即撤销并入日志。异常时可能无法自动恢复，请确保能够随时拔掉充电线。</div>
         <button type="button" id="protoResetPPS" class="button">恢复默认</button>
         <p id="protoSaveStatusPPS" class="save-status" role="status">恢复默认仅重置本协议的电压和投票上限。</p>
+      </div>
+    </section>
+    <section id="control-detail-VOOC" class="control-detail" hidden aria-label="VOOC BCC 投票设置">
+      <div class="detail-toolbar">
+        <button type="button" class="detail-back" data-control-back aria-label="返回控制主页">‹ <span>返回</span></button>
+        <strong>VOOC / SUPERVOOC</strong>
+      </div>
+      <div class="proto-body">
+        <label class="switch-row">
+          <input type="checkbox" id="protoSwitchVOOC" role="switch" aria-describedby="voocFlow">
+          <span class="switch-track" aria-hidden="true"></span>
+          <span class="switch-text">VOOC 恒压涓流控制：<span id="protoStateVOOC">读取中…</span></span>
+        </label>
+        <div class="setting-divider" role="separator" aria-hidden="true"></div>
+        <div class="metric"><div class="name">当前 BCC 请求</div><div id="targetValueVOOC" class="value">—</div></div>
+        <p id="voocBccStatus" class="detail" role="status">正在读取 BCC 请求与系统有效投票…</p>
+        <p id="voocFlow" class="vote-note">仅在 VOOC 充电时接管。模块会临时清零可恢复的降温投票并锁定相关节点，退出后恢复。升级后需手动开启。</p>
       </div>
     </section>
     <section id="control-detail-advanced" class="control-detail" hidden aria-label="电流控制高级设置">
@@ -578,9 +607,9 @@
         <p id="thermalStatus" class="detail" role="status">正在读取温度控制状态…</p>
         <div class="limit-control">
           <div class="name">温度上限（°C）</div>
-          <input type="range" id="thermalLimitRange" min="20" max="60" step="1" value="50" aria-label="温度上限滑动条">
-          <input type="number" id="thermalLimitInput" min="20" max="60" step="1" value="50" aria-label="温度上限输入框">
-          <div class="detail">温度上限：<strong id="thermalLimitValue">50</strong> °C · 默认 50，可调范围 20–60</div>
+          <input type="range" id="thermalLimitRange" min="1" max="100" step="1" value="50" aria-label="温度上限滑动条">
+          <input type="number" id="thermalLimitInput" min="1" max="100" step="1" value="50" aria-label="温度上限输入框">
+          <div class="detail">温度上限：<strong id="thermalLimitValue">50</strong> °C · 默认 50，可调范围 1–100</div>
         </div>
         <div class="setting-divider" role="separator" aria-hidden="true"></div>
         <div class="limit-control">
@@ -793,7 +822,7 @@
       <div class="log-header"><span id="count">0 条记录</span><span id="fileSize">—</span></div>
       <div class="log-list" id="entries"><div class="empty">正在读取日志…</div></div>
     </section>
-    <p class="footer">本模块仅在 UFCS / PPS 协议下控制投票值；VOOC 只读识别。内核请求不等于实测电流；温度控制可在设置中开启。温度伪装可在设置中开启，属于伪装读数，需自行评估风险。</p>
+    <p class="footer">UFCS / PPS 使用 force 接口；VOOC 通过 bcc_current 请求普通 BCC 投票。投票请求不等于实测电流。温度伪装属于伪装读数，可在设置中关闭。</p>
     </section>
   <section id="page-history" class="tab-page" role="tabpanel" aria-labelledby="tab-history" hidden>
     <div class="history-heading">

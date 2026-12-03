@@ -4,6 +4,7 @@
   const L = window.OplusVotableLog;
   const SCRIPT = '/data/adb/modules/oplus-votable/webroot/log-reader.sh';
   const CONTROL = '/data/adb/modules/oplus-votable/charge-test.sh';
+  const VOOC_BCC = '/data/adb/modules/oplus-votable/vooc-control.sh';
   const ALLOWED_COMMANDS = Object.freeze({
     status: 'sh ' + SCRIPT + ' --status',
     battery: 'sh ' + SCRIPT + ' --battery',
@@ -15,6 +16,7 @@
     latest: 'sh ' + SCRIPT + ' --latest',
     previous: 'sh ' + SCRIPT + ' --previous',
     controlStatus: 'sh ' + CONTROL + ' --status',
+    voocBccStatus: 'sh ' + VOOC_BCC + ' --status',
     monitorEnable: 'sh ' + CONTROL + ' --monitor-enable',
     monitorDisable: 'sh ' + CONTROL + ' --monitor-disable',
     thermalStatus: 'sh ' + CONTROL + ' --thermal-status',
@@ -37,6 +39,7 @@
   let monitorEnabled = true;
   let activeProtocol = 'NONE';
   let onlineProtocol = 'NONE';
+  let voocBcc = null;
   let batteryData = Object.create(null);
   let currentProtocol = null;
   let negotiationRaw = null;
@@ -49,12 +52,14 @@
   const PROTOS = Object.freeze([
     {id: 'ufcs', key: 'UFCS'},
     {id: 'pps', key: 'PPS'},
+    {id: 'vooc', key: 'VOOC'},
   ]);
-  const PROTO_LABEL = Object.freeze({ufcs: 'UFCS', pps: 'PPS'});
+  const PROTO_LABEL = Object.freeze({ufcs: 'UFCS', pps: 'PPS', vooc: 'VOOC'});
   const PROTO_DEFAULTS = Object.freeze({ufcs: {limitMv: 4560, voteMax: 10900}, pps: {limitMv: 4460, voteMax: 5800}});
   const protoState = {
     ufcs: {enabled: true, ...PROTO_DEFAULTS.ufcs, target: '—', busy: false},
     pps: {enabled: true, ...PROTO_DEFAULTS.pps, target: '—', busy: false},
+    vooc: {enabled: false, target: '—', busy: false},
   };
   const ADV_DEFAULTS = Object.freeze({voteInitial: 2000, intervalMs: 100, raiseStep: 100, lowerStep: 1000, cutoffGapMv: -50, earlyGapMv: -10, earlyStepMa: 200});
   const advState = {...ADV_DEFAULTS};
@@ -69,7 +74,7 @@
     earlyStepMa: {min: 0, max: 1000, el: 'advEarlyStep', set: '--early-step-set', key: 'EARLY_STEP_MA'},
   });
   const THERMAL = Object.freeze({
-    limit: {min: 20, max: 60, el: 'thermalLimit', set: '--thermal-limit-set', key: 'THERMAL_LIMIT_C'},
+    limit: {min: 1, max: 100, el: 'thermalLimit', set: '--thermal-limit-set', key: 'THERMAL_LIMIT_C'},
     vote: {min: 500, max: 5000, el: 'thermalVote', set: '--thermal-vote-set', key: 'THERMAL_VOTE_MA'},
     gap: {min: 1, max: 5, el: 'thermalGap', set: '--thermal-gap-set', key: 'THERMAL_GAP_C'},
   });
@@ -329,6 +334,7 @@
     tag.textContent = protoTagText(id);
     tag.className = 'proto-tag ' + (s.enabled ? 'on' : 'off');
     el('targetValue' + K).textContent = activeProtocol === K && pulse.state === 'PAUSED' ? 'MMI 停充' : voteText(s.target);
+    if (id === 'vooc') return;
     for (const [prefix, value] of [['limit', s.limitMv], ['voteMax', s.voteMax]]) {
       const range = el(prefix + 'Range' + K), input = el(prefix + 'Input' + K);
       if (editingSetting(range, input)) continue;
@@ -1508,9 +1514,10 @@
     PULSE_PAUSED: '间断充电暂停阶段：MMI 已请求停充，计时结束后恢复已收敛目标并检查电压。',
     MMI_RECOVERY_REQUIRED: 'MMI 恢复尚未确认，后台正在重试。',
     PULSE_ERROR: '间断充电计时或投票写入异常，请检查日志。',
-    WAITING_PROTOCOL: '监测中：等待 UFCS / PPS 接入。',
+    WAITING_PROTOCOL: '监测中：等待 UFCS / PPS / VOOC 接入。',
     PROTOCOL_DISABLED: '检测到在线协议，但该协议开关已关闭，未接管。',
-    UNSUPPORTED_PROTOCOL: '当前为 VOOC / SUPERVOOC，仅提供只读诊断，不进行电流控制。',
+    UNSUPPORTED_PROTOCOL: 'VOOC 使用独立 BCC 控制器，通过 bcc_current 写入普通投票；请查看 VOOC 页面。',
+    VOOC_BCC_ACTIVE: 'VOOC BCC 普通投票控制中。请求值不等于实测电流。',
     PROTOCOL_CONFLICT: '同时检测到多个协议，为避免误操作未接管。',
     PROTOCOL_CHANGED: '协议已变化，已撤销控制，监测继续。',
     MONITOR_OFF: '自动监测已关闭。',
@@ -1523,7 +1530,8 @@
     const systemControlled=controlPhase==='SYSTEM';
     el('stateName').textContent = systemControlled?'系统接管':name;
     const writeError = ['VOTE_WRITE_ERROR','SYSTEM_HANDOFF_ERROR','MMI_RECOVERY_REQUIRED','BACKGROUND_FREEZER_ERROR'].includes(controlReason);
-    el('stateDetail').textContent = writeError || systemControlled ? reasons[controlReason] : detail;
+    el('stateDetail').textContent = activeProtocol==='VOOC' ? reasons.VOOC_BCC_ACTIVE :
+      writeError || systemControlled ? reasons[controlReason] : detail;
     el('stateDot').className = 'state-dot ' + (writeError ? 'danger' : level);
     el('phaseValue').textContent = phases[controlPhase] || controlPhase || '—';
     el('monitorSwitch').checked = monitorEnabled;
@@ -1538,9 +1546,28 @@
     paintPulse();
     paintCv();
     paintHandoff();
+    if (voocBcc) {
+      const s=voocBcc;
+      const stages={IDLE:'待机',RISE:'升流',CV:'恒压',TC:'涓流',FULL:'已交回系统'};
+      const messages={TRACKING:'',WAITING_VOOC:'等待接入 VOOC',WAITING_CHARGING:'等待系统开始充电',
+        FULL:'达到判满条件',STOPPED:'已关闭',UNSUPPORTED:'当前设备不支持',EXTERNAL_BCC_CHANGED:'系统调整了 BCC，模块已退出',
+        VOLTAGE_PROTECTION:'电压保护暂停充电',START_BLOCKED:'暂不允许接管',PULSE_PAUSED:'间断充电暂停',
+        NODE_LOCK_FAILED:'节点锁定失败',NODE_LOCK_CHANGED:'节点状态已被系统改写，模块已退出',
+        RESTORE_FAILED:'节点或投票尚未恢复',THERMAL_HANDOFF:'温度升高，已恢复系统限流',
+        COOL_DOWN_UNRESTORABLE:'无法确认系统降温投票，暂不接管'};
+      const reason=messages[s.VOOC_REASON]??s.VOOC_REASON??'';
+      const state=s.VOOC_STATE||'UNKNOWN';
+      const target=/^\d+$/.test(s.VOOC_TARGET_MA||'')&&s.VOOC_ACTIVE==='YES'?s.VOOC_TARGET_MA+' mA':'—';
+      const effective=/^\d+$/.test(s.VOOC_EFFECTIVE_MA||'')?s.VOOC_EFFECTIVE_MA+' mA':'—';
+      const current=/^\d+$/.test(s.VOOC_CURRENT_MA||'')?(Number(s.VOOC_CURRENT_MA)/1000).toFixed(2)+' A':'—';
+      const locked=s.VOOC_NODE_LOCK==='FULL'?' · 节点已锁定':s.VOOC_NODE_LOCK==='PARTIAL'?' · 已锁定可恢复的节点':'';
+      el('voocBccStatus').textContent='BCC '+state+' · '+(stages[s.VOOC_PHASE]||'待机')+(reason?' · '+reason:'')+' · 模块请求 '+target+
+        ' · 系统有效投票 '+effective+' · 实测电池电流 '+current+locked;
+    } else el('voocBccStatus').textContent='BCC 状态暂时无法读取，请检查控制服务。';
     el('controlLease').textContent = writeError ? (controlReason==='BACKGROUND_FREEZER_ERROR'?'后台运行无法确认，未建立控制租约。':(controlReason==='VOTE_WRITE_ERROR'?'投票调整':'交回系统')+'尚未确认，请检查日志与内核节点。') : systemControlled?'本模块强制投票已撤销，当前由系统控制。':controlState === 'RUNNING'
       ? '已确认本模块控制进程及 ' +
-        (PROTO_LABEL[activeProtocol.toLowerCase()] || activeProtocol) + ' 驱动强制状态'
+        (PROTO_LABEL[activeProtocol.toLowerCase()] || activeProtocol) +
+        (activeProtocol==='VOOC'?' BCC 普通投票状态':' 驱动强制状态')
       : controlState === 'RECOVERY_REQUIRED'
         ? '控制状态异常：检测到残留租约' : '当前无控制租约';
     const text = message || reasons[controlReason] || '';
@@ -1550,6 +1577,7 @@
     }
   }
 
+
   async function refreshControl() {
     const revision = thermalRevision;
     const fakeReadRevision = fakeRevision;
@@ -1558,6 +1586,8 @@
     const cvRevision = cv.revision;
     const handoffRevision = handoff.revision;
     const data = L.parseStatus(await run('controlStatus'));
+    try { voocBcc=L.parseStatus(await run('voocBccStatus')); }
+    catch { voocBcc=null; }
     if (!Object.prototype.hasOwnProperty.call(controlNames, data.CONTROL_STATE)) {
       throw new Error('控制状态响应无法识别');
     }
@@ -1567,15 +1597,24 @@
     monitorEnabled = data.MONITOR_ENABLED === 'YES';
     activeProtocol = data.ACTIVE_PROTOCOL || 'NONE';
     onlineProtocol = data.ONLINE_PROTOCOL || 'NONE';
+    if (voocBcc?.VOOC_ACTIVE==='YES' && ['RUNNING','PAUSED'].includes(voocBcc.VOOC_STATE)) {
+      activeProtocol='VOOC'; controlState='RUNNING'; controlPhase=voocBcc.VOOC_STATE==='PAUSED'?'PAUSED':'RUNNING';
+      controlReason='VOOC_BCC_ACTIVE';
+    }
     for (const {id, key} of PROTOS) {
       const s = protoState[id];
       s.enabled = data[key + '_ENABLED'] === 'YES';
+      if (id === 'vooc') {
+        s.target = activeProtocol === key && /^[1-9]\d*$/.test(voocBcc?.VOOC_TARGET_MA || '') ? voocBcc.VOOC_TARGET_MA : '—';
+        continue;
+      }
       const lm = Number(data[key + '_LIMIT_MV']);
       if (Number.isFinite(lm) && lm >= LIMIT_MIN && lm <= (id === 'ufcs' ? UFCS_LIMIT_MAX : LIMIT_MAX)) s.limitMv = lm;
       const vm = Number(data[key + '_VOTE_MAX']);
       const max = id === 'pps' ? PPS_VOTE_MAX_MAX : VOTE_MAX_MAX;
       if (Number.isFinite(vm) && vm >= VOTE_MAX_MIN && vm <= max) s.voteMax = vm;
-      s.target = activeProtocol === key && /^[1-9]\d*$/.test(data.TARGET_RAW || '') ? data.TARGET_RAW : '—';
+      const target=data.TARGET_RAW;
+      s.target = activeProtocol === key && /^[1-9]\d*$/.test(target || '') ? target : '—';
     }
     for (const field of Object.keys(ADV)) {
       const meta = ADV[field];
@@ -1812,7 +1851,7 @@
   // 只改变当前 WebUI 的可见内容，不修改 URL/Hash 或 pushState。
   // 这样底部 Tab 与子页面切换均不堆叠历史，系统返回一次即可退出 WebUI。
   const PAGES = ['overview', 'control', 'history', 'diagnostics', 'logs'];
-  const CONTROL_DETAILS = ['UFCS', 'PPS', 'advanced', 'thermal', 'faketemp', 'pulse', 'cv', 'handoff'];
+  const CONTROL_DETAILS = ['UFCS', 'PPS', 'VOOC', 'advanced', 'thermal', 'faketemp', 'pulse', 'cv', 'handoff'];
   function showControlDetail(detail) {
     controlDetail = CONTROL_DETAILS.includes(detail) ? detail : null;
     el('control-index').hidden = controlDetail !== null;
@@ -2002,8 +2041,9 @@
   el('fakeOffsetRange').addEventListener('change', () => runFake('offset', el('fakeOffsetRange').value));
   el('fakeOffsetInput').addEventListener('change', () => runFake('offset', el('fakeOffsetInput').value.trim()));
   for (const {id, key} of PROTOS) {
-    el('protoReset' + key).addEventListener('click', () => resetProto(id));
     el('protoSwitch' + key).addEventListener('change', () => toggleProto(id));
+    if (id === 'vooc') continue;
+    el('protoReset' + key).addEventListener('click', () => resetProto(id));
     el('limitRange' + key).addEventListener('input', () => {
       const n = Number(el('limitRange' + key).value);
       el('limitInput' + key).value = String(n);

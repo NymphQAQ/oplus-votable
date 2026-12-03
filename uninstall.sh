@@ -2,6 +2,9 @@
 MODDIR="${0%/*}"
 D='/data/adb/oplus-votable'
 if [ -d "$D" ] && [ ! -L "$D" ]; then
+  if [ -f "$MODDIR/vooc-control.sh" ]; then
+    sh "$MODDIR/vooc-control.sh" --disable >/dev/null 2>&1 || :
+  fi
   if [ -f "$MODDIR/charging-history.sh" ]; then
     sh "$MODDIR/charging-history.sh" --stop >/dev/null 2>&1 || :
   fi

@@ -60,7 +60,7 @@ function openWebUi(settings={},onSet,onCommand,bridge,storage=new Map()) {
       map.get(id).max=/max="([^"]*)"/.exec(tag)?.[1] || '';
     }
   }
-  const entries=['UFCS','PPS','advanced','thermal','faketemp','pulse','cv','handoff'].map(id=>{
+  const entries=['UFCS','PPS','VOOC','advanced','thermal','faketemp','pulse','cv','handoff'].map(id=>{
     const n=mockElement();n.dataset.detail=id;return n;
   });
   const backs=entries.map(()=>mockElement());
@@ -90,6 +90,16 @@ function openWebUi(settings={},onSet,onCommand,bridge,storage=new Map()) {
     ksu:{async exec(cmd) {
       const response=await onCommand?.(cmd);
       if(response !== undefined) return response;
+      if(cmd.includes('vooc-control.sh') && cmd.endsWith('--status')) return [
+        'VOOC_ENABLED='+((settings.VOOC_ENABLED||'NO')),
+        'VOOC_SUPPORTED=YES','VOOC_STATE='+(settings.BCC_STATE||'OFF'),
+        'VOOC_REASON='+(settings.BCC_REASON||'STOPPED'),
+        'VOOC_PHASE='+(settings.BCC_PHASE||'IDLE'),
+        'VOOC_ACTIVE='+(settings.BCC_ACTIVE||'NO'),
+        'VOOC_TARGET_MA='+(settings.BCC_TARGET||'0'),
+        'VOOC_EFFECTIVE_MA='+(settings.BCC_EFFECTIVE||'9500'),
+        'VOOC_NODE_LOCK='+(settings.BCC_NODE_LOCK||'OFF'),
+      ].join(';');
       if(cmd.includes('--votables')) {scans++;return 'VOTABLES_UNAVAILABLE';}
       const setter=/--(vote-initial|interval|raise-step|lower-step|cutoff-gap|early-gap|early-step|thermal-limit|thermal-vote|thermal-gap|cv-start|cv-offset|cv-band|cv-raise|cv-lower|cv-wait|cv-fast-gap)-set (-?\d+)$/.exec(cmd);
       if(setter) {
@@ -102,13 +112,21 @@ function openWebUi(settings={},onSet,onCommand,bridge,storage=new Map()) {
         settings[keys[setter[1]]]=setter[2];
         return keys[setter[1]]+'='+setter[2];
       }
-      const protoSetter=/--(limit-set|vote-max-set) (ufcs|pps) (\d+)$/.exec(cmd);
+      const protoSetter=/--(limit-set|vote-max-set) (ufcs|pps|vooc) (\d+)$/.exec(cmd);
       if(protoSetter) {
         writes++;
         await onSet?.(protoSetter[1],protoSetter[3],protoSetter[2]);
         const key=protoSetter[2].toUpperCase()+(protoSetter[1]==='limit-set'?'_LIMIT_MV':'_VOTE_MAX');
         settings[key]=protoSetter[3];
         return key+'='+protoSetter[3];
+      }
+      const protoToggle=/--proto-(enable|disable) (ufcs|pps|vooc)$/.exec(cmd);
+      if(protoToggle) {
+        writes++;
+        await onSet?.('proto-'+protoToggle[1],protoToggle[2]);
+        const key=protoToggle[2].toUpperCase()+'_ENABLED';
+        settings[key]=protoToggle[1]==='enable'?'YES':'NO';
+        return key+'='+settings[key];
       }
       if(/--(monitor-enable|monitor-disable)/.test(cmd)) writes++;
       if(/--pulse-(enable|disable)$/.test(cmd)) {
@@ -208,6 +226,7 @@ function openWebUi(settings={},onSet,onCommand,bridge,storage=new Map()) {
         'MONITOR_ENABLED=YES','ACTIVE_PROTOCOL=NONE','ONLINE_PROTOCOL=NONE',
         'UFCS_ENABLED=YES','UFCS_LIMIT_MV=4560','UFCS_VOTE_MAX=9000',
         'PPS_ENABLED=YES','PPS_LIMIT_MV=4500','PPS_VOTE_MAX=5000',
+        'VOOC_ENABLED=NO',
         'VOTE_INITIAL=1000','INTERVAL_MS=100','RAISE_STEP=100',
         'LOWER_STEP=500','CUTOFF_GAP_MV=-50','EARLY_GAP_MV=0','EARLY_STEP_MA=0',
         thermalStatus,
@@ -232,13 +251,40 @@ function openWebUi(settings={},onSet,onCommand,bridge,storage=new Map()) {
   const history={pushState(){assert.fail('不允许 pushState');},
     replaceState(){assert.fail('不允许 replaceState');}};
   runInNewContext(script,{
-    window,document:doc,location,history,navigator:{},setInterval(fn,ms){timers.push({fn,ms});},setTimeout(){},clearTimeout(){},
+    window,document:doc,location,history,navigator:{},setInterval(fn,ms){timers.push({fn,ms});},setTimeout(fn,ms){if(ms===300)queueMicrotask(fn);},clearTimeout(){},
     console, Date, Promise,
   });
   const el=id=>map.get(id);
   return {el,entries,backs,location,initialUrl,doc,timers,
     window, get writes(){return writes;},get scans(){return scans;}};
 }
+
+test('VOOC 页面只有一个控制开关，默认关闭',async()=>{
+  const settings={},ui=openWebUi(settings),flush=()=>new Promise(resolve=>setImmediate(resolve));
+  await flush();
+  ui.el('tab-control').emit('click');
+  ui.entries.find(entry=>entry.dataset.detail==='VOOC').emit('click');
+  assert.equal(ui.el('control-detail-VOOC').hidden,false);
+  assert.equal(ui.el('protoSwitchVOOC').checked,false);
+  ui.el('protoSwitchVOOC').checked=true;
+  await ui.el('protoSwitchVOOC').emit('change');
+  assert.equal(settings.VOOC_ENABLED,'YES');
+  ui.el('protoSwitchVOOC').checked=false;
+  await ui.el('protoSwitchVOOC').emit('change');
+  assert.equal(settings.VOOC_ENABLED,'NO');
+  const reopened=openWebUi(settings);await flush();
+  assert.equal(reopened.el('protoSwitchVOOC').checked,false);
+});
+
+test('VOOC 页面报告当前阶段和节点锁定状态',async()=>{
+  const ui=openWebUi({CONTROL_STATE:'STOPPED',PHASE:'IDLE',REASON:'UNSUPPORTED_PROTOCOL',ONLINE_PROTOCOL:'VOOC',
+    VOOC_ENABLED:'YES',BCC_STATE:'RUNNING',BCC_PHASE:'TC',BCC_REASON:'TRACKING',BCC_ACTIVE:'YES',BCC_TARGET:'2500',
+    BCC_EFFECTIVE:'2000',BCC_NODE_LOCK:'PARTIAL'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(ui.el('targetValueVOOC').textContent,'2500 mA');
+  assert.equal(ui.el('protoTagVOOC').textContent,'控制中');
+  assert.match(ui.el('voocBccStatus').textContent,/BCC RUNNING · 涓流.*模块请求 2500 mA · 系统有效投票 2000 mA.*已锁定可恢复的节点/);
+});
 
 test('投票写入失败时显示异常，不显示控制调整已确认',async ()=>{
   const ui=openWebUi({CONTROL_STATE:'RUNNING',PHASE:'RUNNING',REASON:'VOTE_WRITE_ERROR',ACTIVE_PROTOCOL:'UFCS',TARGET_RAW:'5000'});
@@ -836,12 +882,12 @@ test('温控开关和三组滑条输入保存回读，边界生效，重开保�
     assert.equal(ui.el(id+'Range').value,value);
     assert.equal(ui.el(id+'Input').value,value);
   }
-  for(const [id,value] of [['thermalVote','499'],['thermalVote','5001'],['thermalGap','0'],['thermalGap','6'],['thermalLimit','60.5']]) {
+  for(const [id,value] of [['thermalVote','499'],['thermalVote','5001'],['thermalGap','0'],['thermalGap','6'],['thermalLimit','0'],['thermalLimit','101'],['thermalLimit','60.5']]) {
     ui.el(id+'Input').value=value;
     await ui.el(id+'Input').emit('change');
   }
   assert.equal(ui.writes,0,'非法输入不得写入后台');
-  for(const [id,value] of [['thermalLimit','60'],['thermalVote','500'],['thermalGap','5']]) {
+  for(const [id,value] of [['thermalLimit','1'],['thermalLimit','100'],['thermalVote','500'],['thermalGap','5']]) {
     ui.el(id+'Range').value=value;
     ui.el(id+'Range').emit('input');
     assert.equal(ui.el(id+'Input').value,value);
@@ -857,7 +903,7 @@ test('温控开关和三组滑条输入保存回读，边界生效，重开保�
   const reopened=openWebUi(settings);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(reopened.el('thermalSwitch').checked,true);
-  assert.equal(reopened.el('thermalLimitInput').value,'60');
+  assert.equal(reopened.el('thermalLimitInput').value,'100');
   assert.equal(reopened.el('thermalVoteInput').value,'5000');
   assert.equal(reopened.el('thermalGapInput').value,'5');
 });

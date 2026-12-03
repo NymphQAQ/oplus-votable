@@ -6,6 +6,7 @@
   "PPS_ENABLED": "YES",
   "PPS_LIMIT_MV": "4460",
   "PPS_VOTE_MAX": "5800",
+  "VOOC_ENABLED": "NO",
   "VOTE_INITIAL": "2000",
   "INTERVAL_MS": "100",
   "RAISE_STEP": "100",

@@ -19,7 +19,7 @@ function fixture(t,{int32=false}={}) {
   const base=mkdtempSync(join(tmpdir(),'opv-history-'));
   const children=[];
   const data=join(base,'data'),sys=join(base,'power_supply'),bin=join(base,'bin'),dir=join(data,'charging-history'),votes=join(base,'votes');
-  for(const d of [data,dir,bin,...['UFCS_CURR','PPS_CURR'].map(n=>join(votes,n)),...['battery','usb','wireless','ac'].map(n=>join(sys,n))])mkdirSync(d,{recursive:true});
+  for(const d of [data,dir,bin,...['UFCS_CURR','PPS_CURR','VOOC_CURR'].map(n=>join(votes,n)),...['battery','usb','wireless','ac','mms/vooc'].map(n=>join(sys,n))])mkdirSync(d,{recursive:true});
   const put=(p,v)=>writeFileSync(p,String(v));
   for(const [n,v] of Object.entries({capacity:20,temp:350,voltage_now:4500000,current_now:-2000,model_name:'oplus battery',status:'Charging'}))put(join(sys,'battery',n),v);
   for(const s of ['usb','wireless','ac'])put(join(sys,s,'online'),0);
@@ -30,6 +30,7 @@ function fixture(t,{int32=false}={}) {
   const shell=join(base,'charging-history.sh');
   put(join(base,'cmdline'),'sh\0'+shell+'\0--run\0');
   let script=source.replaceAll('/data/adb/oplus-votable',data).replaceAll('/sys/class/power_supply',sys)
+    .replaceAll('/sys/class/oplus_mms',join(sys,'mms'))
     .replaceAll('/proc/oplus-votable',votes)
     .replaceAll('/proc/sys/kernel/random/boot_id',join(base,'boot')).replaceAll('/proc/uptime',join(base,'uptime'))
     .replaceAll('/proc/$pid/cmdline',join(base,'cmdline'));
@@ -64,11 +65,11 @@ function fixture(t,{int32=false}={}) {
   return {base,data,sys,dir,votes,put,shell,cmd,list,clock,start};
 }
 
-test('仅记录同次开机、存活进程且节点匹配的 UFCS/PPS 强制投票，撤销和旧数据留空',async t=>{
+test('UFCS/PPS 强制投票按租约采样；旧 VOOC force 不再作为有效控制请求',async t=>{
   const f=fixture(t),lease=join(f.data,'active-test.lease');
   const setVote=(proto,target,active=1)=>{
     f.put(lease,[boot,100,process.pid,target,proto].join(' '));
-    const node=join(f.votes,proto==='ufcs'?'UFCS_CURR':'PPS_CURR');
+    const node=join(f.votes,proto==='ufcs'?'UFCS_CURR':proto==='vooc'?'VOOC_CURR':'PPS_CURR');
     f.put(join(node,'force_active'),active);f.put(join(node,'force_val'),target);
   };
   setVote('ufcs',9000);f.put(join(f.sys,'usb/online'),1);f.start();
@@ -84,12 +85,27 @@ test('仅记录同次开机、存活进程且节点匹配的 UFCS/PPS 强制投�
   setVote('ufcs',9000,0);await next(null);
   setVote('ufcs',8000);f.put(join(f.votes,'UFCS_CURR/force_val'),7000);await next(null);
   setVote('pps',5000);await next(5000);
+  setVote('vooc',3000);await next(null);
   setVote('ufcs',0);await next(0);
   f.put(lease,['abcdefab',100,process.pid,0,'ufcs'].join(' '));await next(null);
   setVote('ufcs',9000);f.put(lease,[boot,100,999999999,9000,'ufcs'].join(' '));await next(null);
   setVote('ufcs',9000);f.put(lease,[boot,100,process.pid,9000,'../../bad'].join(' '));await next(null);
   assert.equal(read().maxima.vote,9000);
   assert.equal(readFileSync(join(f.votes,'UFCS_CURR/force_val'),'utf8'),'9000','采样只读投票节点');
+});
+
+test('VOOC 普通 BCC 请求按独立租约采样，外部改写、撤销和离线时留空',async t=>{
+  const f=fixture(t),lease=join(f.data,'vooc-bcc.lease'),node=join(f.votes,'VOOC_CURR');
+  f.put(lease,[boot,100,process.pid,3000,'vooc',1,11000,100,0].join(' '));
+  f.put(join(node,'force_active'),0);f.put(join(node,'status'),'VOOC_CURR: BCC_VOTER: en=1 v=3000\n');
+  f.put(join(f.sys,'mms/vooc/item_id'),0);f.put(join(f.sys,'mms/vooc/data'),1);
+  f.put(join(f.sys,'usb/online'),1);f.start();await waitFor(()=>f.list().sessions.length===1,'开始 VOOC 记录');
+  const id=f.list().active,read=()=>H.parseRecords(f.cmd('--read',id).stdout,id);
+  assert.equal(read().rows[0].vote,3000);
+  f.put(join(node,'status'),'VOOC_CURR: BCC_VOTER: en=1 v=4000\n');f.clock(100200);
+  await waitFor(()=>read().rows.at(-1).elapsed===200,'外部更新');assert.equal(read().rows.at(-1).vote,null);
+  f.put(join(node,'status'),'VOOC_CURR: BCC_VOTER: en=1 v=3000\n');f.put(join(f.sys,'mms/vooc/data'),0);f.clock(100400);
+  await waitFor(()=>read().rows.at(-1).elapsed===400,'离线');assert.equal(read().rows.at(-1).vote,null);
 });
 
 test('连接创建记录，满电和间断阶段不拆分，拔线结束，再连接保存新记录',async t=>{

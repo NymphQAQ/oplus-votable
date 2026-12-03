@@ -1,7 +1,7 @@
 id=oplus-votable
 name=oplus-votable
-version=0.9.29-compact-chart
-versionCode=66
+version=0.9.38-vooc-lock
+versionCode=75
 author=神之飞雪
-description=充电统计采用紧凑布局，功率蓝、电量绿、温度红、电压黄、投票黑，五线均为实线，图表高度随屏幕调整。保留全程最高值、双指缩放、双电芯显示、自适应/固定温度伪装，以及原有 UFCS/PPS 控制、温控与充电记录。
+description=VOOC/SUPERVOOC 单开关控制，接管期间锁定可恢复的 BCC 与降温节点。温度上限可调 1–100°C。
 hasWebUi=true

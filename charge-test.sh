@@ -1,5 +1,6 @@
 #!/system/bin/sh
-# 自适应多协议电流控制：仅 UFCS / PPS；VOOC 仅保留旧租约撤销兼容。
+# 通用 force_val/force_active 电流控制仅用于 UFCS/PPS。
+# VOOC 由独立 vooc-control.sh 通过已验证的 bcc_current 控制。
 #   监测总开关开启、对应协议在线、且该协议开关开启时，接管其 *_CURR 投票节点。
 #   投票值从「投票初始值」起步，每「监控时间」检查一次：
 #     电压 < 设定值 + 升流截止压差 -> 投票值 + 提升步进（最高为投票值上限）
@@ -50,6 +51,8 @@ TLIMF="$D/auto-control.thermal-limit-c"
 TVOTEF="$D/auto-control.thermal-vote-ma"
 TGAPF="$D/auto-control.thermal-gap-c"
 DEFAULT_THERMAL_LIMIT=50
+THERMAL_LIMIT_MIN=1
+THERMAL_LIMIT_MAX=100
 DEFAULT_THERMAL_VOTE=1000
 DEFAULT_THERMAL_GAP=2
 FTENF="$D/auto-control.fake-temp-enabled"
@@ -99,7 +102,7 @@ LIMIT_MIN_MV=3800
 LIMIT_MAX_MV=4560
 UFCS_LIMIT_MAX_MV=4660
 CMD="${1:---status}"
-[ "$#" -le 3 ] || exit 2
+[ "${OPLUS_CONTROL_LIBRARY:-0}" = 1 ] || [ "$#" -le 3 ] || exit 2
 
 log() {
   printf '%s\n' "$1"
@@ -151,14 +154,13 @@ current_boot=''
 read_value /proc/sys/kernel/random/boot_id && current_boot="$value"
 boot_id() { [ -n "$current_boot" ] && printf '%s' "$current_boot"; }
 
-# 旧版可能留下 VOOC 租约：只允许校验并撤销，不允许新建 VOOC 控制。
 valid_proto() { case "$1" in ufcs|vooc|pps) return 0;; *) return 1;; esac; }
 control_proto() { case "$1" in ufcs|pps) return 0;; *) return 1;; esac; }
 proto_key() { case "$1" in ufcs) printf 'UFCS';; vooc) printf 'VOOC';; pps) printf 'PPS';; *) printf 'NONE';; esac; }
 proto_node() {
   case "$1" in
     ufcs) printf '/proc/oplus-votable/UFCS_CURR';;
-    vooc) printf '/proc/oplus-votable/VOOC_CURR';; # 旧租约清理专用
+    vooc) printf '/proc/oplus-votable/VOOC_CURR';;
     pps)  printf '/proc/oplus-votable/PPS_CURR';;
     *) return 1;;
   esac
@@ -169,21 +171,32 @@ proto_online() {
   read_value "/sys/class/oplus_mms/$1/item_id" && [ "$value" = 0 ] || return 1
   read_value "/sys/class/oplus_mms/$1/data" && [ "$value" = 1 ]
 }
-proto_config() { printf '%s/auto-control.%s.%s' "$D" "$1" "$2"; }
-# 协议开关：文件缺失或缺省即视为开，只有显式 off 才是关。
-proto_on() { read_value "$D/auto-control.$1.enabled" || value=''; [ "$value" != off ]; }
+proto_config() {
+  case "$1:$2" in
+    vooc:enabled) printf '%s/auto-control.vooc.lock-enabled' "$D";;
+    *) printf '%s/auto-control.%s.%s' "$D" "$1" "$2";;
+  esac
+}
+proto_on() {
+  if [ "$1" = vooc ]; then
+    read_value "$(proto_config vooc enabled)" && [ "$value" = on ]
+  else
+    read_value "$(proto_config "$1" enabled)" || value=''
+    [ "$value" != off ]
+  fi
+}
 # 该协议的设定电压（mV）：缺失或越界回落到各自默认值。
 read_proto_limit() {
   limit_max="$LIMIT_MAX_MV"; [ "$1" != ufcs ] || limit_max="$UFCS_LIMIT_MAX_MV"
   limit_default="$DEFAULT_LIMIT_MV"; [ "$1" != pps ] || limit_default="$DEFAULT_PPS_LIMIT_MV"
-  read_setting "$D/auto-control.$1.limit-mv" "$limit_default" "$LIMIT_MIN_MV" "$limit_max"
+  read_setting "$(proto_config "$1" limit-mv)" "$limit_default" "$LIMIT_MIN_MV" "$limit_max"
   effective_limit_mv="$setting_value"
 }
 proto_limit_mv() { read_proto_limit "$1"; printf '%s' "$effective_limit_mv"; }
 # PPS 最大不得超过 5800；历史 PPS 配置 >5800 时只在运行时夹到 5800。
 # 已有 1000..5800 的用户配置保留，不强制改写存储。
 read_proto_vote_max() {
-  read_value "$D/auto-control.$1.vote-max" || value=''
+  read_value "$(proto_config "$1" vote-max)" || value=''
   v="$value"
   max="$VOTE_MAX_MAX"
   default="$DEFAULT_VOTE_MAX"
@@ -344,7 +357,7 @@ soc_status() {
     "$soc_enabled" "$soc_percent" "$soc_valid" "${encoded_rows:-NONE}" "$soc_match" "$effective_max" "$effective_initial" "$effective_interval" "$effective_raise" "$effective_lower" "$effective_gap"
 }
 thermal_on() { [ ! -e "$TENF" ] || { read_value "$TENF" && [ "$value" = on ]; }; }
-thermal_limit() { file_num "$TLIMF" "$DEFAULT_THERMAL_LIMIT" 20 60; }
+thermal_limit() { file_num "$TLIMF" "$DEFAULT_THERMAL_LIMIT" "$THERMAL_LIMIT_MIN" "$THERMAL_LIMIT_MAX"; }
 thermal_vote() { file_num "$TVOTEF" "$DEFAULT_THERMAL_VOTE" 500 5000; }
 thermal_gap() { file_num "$TGAPF" "$DEFAULT_THERMAL_GAP" 1 5; }
 pulse_on() { read_value "$PENF" && [ "$value" = on ]; }
@@ -418,7 +431,7 @@ pulse_mmi_pause() {
   # 只接管当前允许充电的 MMI 状态，避免恢复其它功能主动关闭的充电。
   [ "$(readbit "$MMI")" = 1 ] && lease_valid || return 1
   mmi_expected="$(awk '{print $4}' "$L" 2>/dev/null)"
-  [ "$(cat "$node/force_val" 2>/dev/null)" = "$mmi_expected" ] || return 1
+  own_vote_matches "$mmi_expected" || return 1
   printf '%s %s\n' "$(boot_id)" "$$" > "$PMMIF.tmp.$$" && mv -f "$PMMIF.tmp.$$" "$PMMIF" || return 1
   if printf '0' > "$MMI" 2>/dev/null && [ "$(readbit "$MMI")" = 0 ]; then return 0; fi
   pulse_mmi_restore || :
@@ -448,7 +461,7 @@ pulse_commit() {
   [ -z "$pulse_error" ] || return 0
   if [ "$pulse_state" = PAUSED ]; then
     if ! pulse_mmi_marker || [ "$mmi_boot" != "$(boot_id)" ] || [ "$(readbit "$MMI")" != 0 ]; then pulse_error=WRITE_ERROR; return; fi
-  elif [ "$(readbit "$node/force_active")" != 1 ] || [ "$(cat "$node/force_val" 2>/dev/null)" != "$target" ]; then
+  elif ! own_vote_matches "$target"; then
     pulse_error=WRITE_ERROR; return
   fi
   read_clock || { pulse_error=CLOCK_ERROR; return; }
@@ -508,7 +521,7 @@ thermal_update() {
       thermal_temp="$(temperature_now)" || thermal_temp=''
       thermal_sample_at="$sample_now"
     fi
-    read_setting "$TLIMF" "$DEFAULT_THERMAL_LIMIT" 20 60; tlimit="$setting_value"
+    read_setting "$TLIMF" "$DEFAULT_THERMAL_LIMIT" "$THERMAL_LIMIT_MIN" "$THERMAL_LIMIT_MAX"; tlimit="$setting_value"
     read_setting "$TGAPF" "$DEFAULT_THERMAL_GAP" 1 5; tgap="$setting_value"
     if ! snum "$thermal_temp"; then
       thermal_state=SENSOR_ERROR
@@ -839,6 +852,10 @@ cv_step() {
     cv_delta="$rstep"; [ "$cv_delta" -le "$cv_raise" ] || cv_delta="$cv_raise"
     target=$((target + cv_delta)); [ "$target" -le "$vm" ] || target="$vm"
   fi
+}
+own_vote_matches() {
+  [ "$(readbit "$node/force_active")" = 1 ] &&
+    [ "$(cat "$node/force_val" 2>/dev/null)" = "$1" ]
 }
 write_vote() {
   read_value "$node/force_val" && num "$value" || return 1
@@ -1385,6 +1402,7 @@ control_run() {
     sleep "$ivl"
   done
 }
+[ "${OPLUS_CONTROL_LIBRARY:-0}" != 1 ] || return 0
 case "$CMD" in
   --control-run)
     control_run
@@ -1406,14 +1424,27 @@ case "$CMD" in
     ;;
   --proto-enable|--proto-disable)
     [ "$#" -eq 2 ] || { echo 'USAGE: --proto-enable|--proto-disable PROTO' >&2; exit 2; }
-    control_proto "$2" || { echo 'INVALID_PROTOCOL' >&2; exit 2; }
+    valid_proto "$2" || { echo 'INVALID_PROTOCOL' >&2; exit 2; }
     mkdir -p "$D" || fail 'STORAGE'
+    proto_file="$(proto_config "$2" enabled)"
+    if [ "$2" = vooc ]; then
+      vooc_script="${0%/*}/vooc-control.sh"
+      [ -f "$vooc_script" ] || fail VOOC_CONTROLLER_MISSING
+      if [ "$CMD" = '--proto-enable' ]; then
+        sh "$vooc_script" --enable || fail VOOC_ENABLE_FAILED
+        echo 'PROTO_ENABLED=VOOC'
+      else
+        sh "$vooc_script" --disable || fail VOOC_RESTORE_FAILED
+        echo 'PROTO_DISABLED=VOOC'
+      fi
+      exit 0
+    fi
     if [ "$CMD" = '--proto-enable' ]; then
-      printf 'on\n' > "$(proto_config "$2" enabled)" || fail 'STORAGE'
+      printf 'on\n' > "$proto_file" || fail 'STORAGE'
       ensure_daemon
       echo "PROTO_ENABLED=$(proto_key "$2")"
     else
-      printf 'off\n' > "$(proto_config "$2" enabled)" || fail 'STORAGE'
+      printf 'off\n' > "$proto_file" || fail 'STORAGE'
       echo "PROTO_DISABLED=$(proto_key "$2")"
     fi
     ;;
@@ -1632,7 +1663,7 @@ case "$CMD" in
     [ "$#" -eq 2 ] || exit 2
     case "$2" in ''|0*|*[!0-9]*) echo INVALID_THERMAL_VALUE >&2; exit 2;; esac
     case "$CMD" in
-      --thermal-limit-set) path="$TLIMF"; lo=20; hi=60; key=THERMAL_LIMIT_C;;
+      --thermal-limit-set) path="$TLIMF"; lo="$THERMAL_LIMIT_MIN"; hi="$THERMAL_LIMIT_MAX"; key=THERMAL_LIMIT_C;;
       --thermal-vote-set) path="$TVOTEF"; lo=500; hi=5000; key=THERMAL_VOTE_MA;;
       --thermal-gap-set) path="$TGAPF"; lo=1; hi=5; key=THERMAL_GAP_C;;
     esac
@@ -1721,10 +1752,11 @@ case "$CMD" in
     done
     [ "$online" -eq 1 ] || online_proto=''
     protos=''
-    for p in ufcs pps; do
+    for p in ufcs vooc pps; do
       k="$(proto_key "$p")"
       en='NO'; proto_on "$p" && en='YES'
-      protos="$protos;${k}_ENABLED=$en;${k}_LIMIT_MV=$(proto_limit_mv "$p");${k}_VOTE_MAX=$(proto_vote_max "$p")"
+      protos="$protos;${k}_ENABLED=$en"
+      if control_proto "$p"; then protos="$protos;${k}_LIMIT_MV=$(proto_limit_mv "$p");${k}_VOTE_MAX=$(proto_vote_max "$p")"; fi
     done
     printf 'CONTROL_STATE=%s;TARGET_RAW=%s;REASON=%s;PHASE=%s;MONITOR_ENABLED=%s;ACTIVE_PROTOCOL=%s;ONLINE_PROTOCOL=%s;VOTE_INITIAL=%s;INTERVAL_MS=%s;RAISE_STEP=%s;LOWER_STEP=%s;CUTOFF_GAP_MV=%s%s;' \
       "$state" "$target" "$reason" "$phase" "$mon" "$(proto_key "$proto")" \

@@ -47,6 +47,10 @@ function mk(t, {fresh=false}={}) {
     'UFCS_CURR: MAX_VOTER: en=1 v=10900\n'+
     'UFCS_CURR: COOL_DOWN_VOTER: en=1 v=6500\n'+
     'UFCS_CURR: effective=COOL_DOWN_VOTER type=Min v=6500\n');
+  put(join(v,'status'),
+    'VOOC_CURR: DEF_VOTER: en=1 v=11000\n'+
+    'VOOC_CURR: BCC_VOTER: en=1 v=11000\n'+
+    'VOOC_CURR: effective=DEF_VOTER type=Min v=11000\n');
   for (const dir of [u,v,p]) {
     put(join(dir,'force_active'),'0');
     put(join(dir,'force_val'),'0');
@@ -96,6 +100,14 @@ function mk(t, {fresh=false}={}) {
   for (const [a,b] of replacements) code=code.split(a).join(b);
   const shell=join(base,'charge-test.sh');
   put(shell,code);
+  // 通用控制器的 VOOC 按钮只委托 BCC 控制器，不应触碰 VOOC force。
+  put(join(base,'vooc-control.sh'),`#!/bin/sh
+case "$1" in
+  --enable) printf 'on\\n' > '${data}/auto-control.vooc.lock-enabled'; echo VOOC_ENABLED=YES;;
+  --disable) printf 'off\\n' > '${data}/auto-control.vooc.lock-enabled'; echo VOOC_ENABLED=NO;;
+  *) exit 2;;
+esac
+`);
   const bin=join(base,'bin'),horaeLog=join(base,'horae.log');
   mkdirSync(bin);
   put(join(bin,'timeout'),'#!/bin/sh\n[ "$1" = 3 ] || [ "$1" = 2 ] || exit 99\nshift\nexec "$@"\n');
@@ -718,7 +730,7 @@ test('温控关闭配置，三项设置校验边界、原子保存、重读保�
   assert.match(st,/THERMAL_ENABLED=NO;THERMAL_LIMIT_C=45;THERMAL_VOTE_MA=1000;THERMAL_GAP_C=2/);
   assert.match(st,/THERMAL_TEMP_DECI=340;THERMAL_STATE=OFF/);
   for (const [arg,values,key,file] of [
-    ['limit',[20,45,60],'THERMAL_LIMIT_C','thermal-limit-c'],
+    ['limit',[1,45,100],'THERMAL_LIMIT_C','thermal-limit-c'],
     ['vote',[500,1000,5000],'THERMAL_VOTE_MA','thermal-vote-ma'],
     ['gap',[1,2,5],'THERMAL_GAP_C','thermal-gap-c'],
   ]) {
@@ -893,7 +905,7 @@ test('--status 兼容已保存的旧参数，未接管时报告 STOPPED',t=>{
     assert.match(r.stdout,new RegExp(k+'_LIMIT_MV='+(k==='PPS'?'4500':'4560')));
     assert.match(r.stdout,new RegExp(k+'_VOTE_MAX='+(k==='PPS'?'5000':'9000')));
   }
-  assert.doesNotMatch(r.stdout,/VOOC_ENABLED|VOOC_VOTE_MAX|VOOC_LIMIT_MV/);
+  assert.match(r.stdout,/VOOC_ENABLED=NO;/);
   assert.match(r.stdout,/VOTE_INITIAL=1000/);
   assert.match(r.stdout,/INTERVAL_MS=100/);
   assert.match(r.stdout,/RAISE_STEP=100/);
@@ -1007,7 +1019,7 @@ test('电压读数为零或读取失败时保守限流，不继续按低电压�
   startDaemon(t,f);
   await waitFor(()=>liveGet(f,'PHASE')==='RUNNING','电压异常时接管');
   assert.ok(Number(liveGet(f,'TARGET'))<=1000);
-  assert.equal(liveGet(f,'REASON'),'VOLTAGE_SENSOR_ERROR');
+  await waitFor(()=>liveGet(f,'REASON')==='VOLTAGE_SENSOR_ERROR','电压异常状态完成首轮更新');
   rmSync(f.volt);
   await sleep(250);
   assert.ok(Number(liveGet(f,'TARGET'))<=1000);
@@ -1070,6 +1082,7 @@ test('--limit-set 按协议校验并持久化设定电压，互不影响',async 
   assert.match(statusOf(f),/PPS_LIMIT_MV=3900/);
   assert.match(statusOf(f),/UFCS_LIMIT_MV=4000/);
   assert.equal(command(f,'--limit-set','vooc','3900').status,2);
+  assert.doesNotMatch(statusOf(f),/VOOC_LIMIT_MV=/);
   assert.equal(command(f,'--limit-set','pps','3700').status,2);
   assert.equal(command(f,'--limit-set','ufcs','4661').status,2);
   assert.equal(command(f,'--limit-set','ufcs','abc').status,2);
@@ -1087,6 +1100,8 @@ test('--vote-max-set 按协议校验并持久化投票值上限',async t=>{
   assert.equal(command(f,'--vote-max-set','pps','5800').status,0);
   assert.equal(command(f,'--vote-max-set','pps','5850').status,2);
   assert.equal(command(f,'--vote-max-set','vooc','5800').status,2);
+  assert.doesNotMatch(statusOf(f),/VOOC_VOTE_MAX=/);
+  assert.equal(command(f,'--vote-max-set','vooc','11001').status,2);
   assert.equal(command(f,'--vote-max-set','ufcs','900').status,2);
   assert.equal(command(f,'--vote-max-set','ufcs','14000').status,2);
   assert.equal(command(f,'--vote-max-set','ufcs','abc').status,2);
@@ -1116,20 +1131,61 @@ test('设定电压生效：更低的设定值把原本会升流的电压判为�
   assert.equal(readFileSync(join(f.u,'force_val'),'utf8'),'1000');
 });
 
-test('VOOC 在线时只报告协议，不创建租约或主动写入 VOOC_CURR',async t=>{
+test('VOOC 默认关闭，不会因为在线而主动写入强制投票',async t=>{
   const f=mk(t);
   online(f,'ufcs',false);
   online(f,'vooc',true);
+  writeFileSync(join(f.data,'auto-control.vooc.enabled'),'on');
+  writeFileSync(join(f.data,'auto-control.vooc.bcc-enabled'),'on');
+  writeFileSync(join(f.data,'auto-control.vooc.limit-mv'),'4460');
+  writeFileSync(join(f.data,'auto-control.vooc.vote-max'),'13300');
   const child=startDaemon(t,f);
-  await waitFor(()=>liveGet(f,'REASON')==='UNSUPPORTED_PROTOCOL','VOOC 未支持阶段');
+  await waitFor(()=>liveGet(f,'REASON')==='UNSUPPORTED_PROTOCOL','通用控制器不接管 VOOC');
   assert.equal(existsSync(leasePath(f)),false);
   assert.equal(readFileSync(join(f.u,'force_active'),'utf8'),'0');
   assert.equal(readFileSync(join(f.v,'force_active'),'utf8'),'0');
   assert.equal(readFileSync(join(f.v,'force_val'),'utf8'),'0');
+  assert.equal(existsSync(join(f.data,'auto-control.vooc.force-test-enabled')),false);
   const st=statusOf(f);
   assert.match(st,/ACTIVE_PROTOCOL=NONE/);
   assert.match(st,/ONLINE_PROTOCOL=VOOC/);
+  assert.match(st,/VOOC_ENABLED=NO;/);
+  assert.equal(readFileSync(join(f.data,'auto-control.vooc.vote-max'),'utf8'),'13300');
   assert.equal(child.exitCode,null);
+});
+
+test('VOOC 单开关委托 BCC 控制器，不向 force 节点写入',async t=>{
+  const f=mk(t);
+  online(f,'ufcs',false); online(f,'vooc',true);
+  assert.equal(command(f,'--limit-set','vooc','4500').status,2);
+  assert.equal(command(f,'--vote-max-set','vooc','3000').status,2);
+  startDaemon(t,f);
+  await waitFor(()=>liveGet(f,'REASON')==='UNSUPPORTED_PROTOCOL','通用控制器始终绕开 VOOC');
+  assert.equal(readFileSync(join(f.v,'force_active'),'utf8'),'0');
+  assert.equal(command(f,'--proto-enable','vooc').status,0);
+  assert.equal(readFileSync(join(f.data,'auto-control.vooc.lock-enabled'),'utf8').trim(),'on');
+  assert.equal(existsSync(join(f.data,'auto-control.vooc.enabled')),false,'旧 VOOC 文件不得作为新开关');
+  await waitFor(()=>liveGet(f,'REASON')==='UNSUPPORTED_PROTOCOL','通用控制进程不接管 VOOC');
+  assert.equal(existsSync(leasePath(f)),false);
+  assert.match(statusOf(f),/VOOC_ENABLED=YES/);
+  assert.equal(readFileSync(join(f.v,'force_active'),'utf8'),'0');
+  assert.equal(readFileSync(join(f.v,'force_val'),'utf8'),'0');
+  assert.equal(readFileSync(join(f.u,'force_active'),'utf8'),'0');
+  assert.equal(readFileSync(join(f.p,'force_active'),'utf8'),'0');
+  assert.equal(command(f,'--proto-disable','vooc').status,0);
+  assert.equal(readFileSync(join(f.data,'auto-control.vooc.lock-enabled'),'utf8').trim(),'off');
+  assert.equal(readFileSync(join(f.v,'force_active'),'utf8'),'0');
+  assert.match(statusOf(f),/VOOC_ENABLED=NO/);
+});
+
+test('历史 force-test-enabled=on 不再允许 VOOC 强制投票',async t=>{
+  const f=mk(t);
+  online(f,'ufcs',false);online(f,'vooc',true);
+  writeFileSync(join(f.data,'auto-control.vooc.force-test-enabled'),'on');
+  startDaemon(t,f);
+  await waitFor(()=>liveGet(f,'REASON')==='UNSUPPORTED_PROTOCOL','旧开关不能启用 VOOC');
+  assert.equal(readFileSync(join(f.v,'force_active'),'utf8'),'0');
+  assert.equal(existsSync(join(f.data,'auto-control.vooc.lock-enabled')),false);
 });
 
 test('PPS 已保存投票上限 5000，过高初始值不会瞬时超限',async t=>{
@@ -1159,11 +1215,11 @@ test('PPS 历史配置低于 5800 原值保留，高于 5800 只在运行时钳�
   assert.match(statusOf(f),/PPS_VOTE_MAX=5800/);
   assert.equal(readFileSync(path,'utf8'),'10700');
   assert.equal(command(f,'--vote-max-set','pps','6000').status,2);
-  assert.equal(command(f,'--proto-enable','vooc').status,2);
-  assert.equal(command(f,'--proto-disable','vooc').status,2);
+  assert.equal(command(f,'--proto-enable','vooc').status,0);
+  assert.equal(command(f,'--proto-disable','vooc').status,0);
 });
 
-test('旧 VOOC 租约只允许安全回收，不再创建新的 VOOC 强制投票',t=>{
+test('旧版 VOOC force 租约仍可安全回收',t=>{
   const f=mk(t);
   writeFileSync(join(f.v,'force_val'),'7500');
   writeFileSync(join(f.v,'force_active'),'1');
